@@ -1,58 +1,41 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BASE_URL="${BASE_URL:-http://localhost:3000}"
-EMAIL="persistence-${GITHUB_RUN_ID:-local}-$(date +%s)@example.com"
-PASSWORD="student123"
+cd "$(dirname "$0")/.."
+base_url="${BASE_URL:-http://localhost:3000}"
+compose=(docker compose "$@")
+email="persistence-$(date +%s)-$$@example.com"
+password=$(openssl rand -hex 16)
+credentials=$(jq -n --arg email "$email" --arg password "$password" '{email: $email, password: $password}')
+registration=$(jq '. + {name: "Persistence Test"}' <<<"$credentials")
 
-echo "Registering a temporary user..."
-register_code=$(curl -sS -o /tmp/register.json -w '%{http_code}' \
-  -H 'Content-Type: application/json' \
-  -d "{\"name\":\"Persistence Test\",\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}" \
-  "$BASE_URL/api/auth/register")
-if [[ "$register_code" != "201" ]]; then
-  cat /tmp/register.json
-  echo "Registration failed: HTTP $register_code"
-  exit 1
-fi
-
-login_code=$(curl -sS -o /tmp/login.json -w '%{http_code}' \
-  -H 'Content-Type: application/json' \
-  -d "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\"}" \
-  "$BASE_URL/api/auth/login")
-[[ "$login_code" == "200" ]] || { cat /tmp/login.json; exit 1; }
-
-TOKEN=$(jq -r '.token' /tmp/login.json)
-[[ -n "$TOKEN" && "$TOKEN" != "null" ]] || { echo "No login token"; exit 1; }
-
-task_code=$(curl -sS -o /tmp/task.json -w '%{http_code}' \
-  -H "Authorization: Bearer $TOKEN" \
-  -H 'Content-Type: application/json' \
+curl -fsS -H 'Content-Type: application/json' -d "$registration" \
+  "$base_url/api/auth/register" >/dev/null
+token=$(curl -fsS -H 'Content-Type: application/json' -d "$credentials" \
+  "$base_url/api/auth/login" | jq -er '.token')
+task_id=$(curl -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
   -d '{"title":"Persistence verification task","description":"Must survive PostgreSQL recreation"}' \
-  "$BASE_URL/api/tasks")
-[[ "$task_code" == "201" ]] || { cat /tmp/task.json; exit 1; }
+  "$base_url/api/tasks" | jq -er '.task.id')
 
-TASK_ID=$(jq -r '.task.id' /tmp/task.json)
-echo "Created task $TASK_ID. Recreating PostgreSQL container while retaining named volume..."
+# Query PostgreSQL directly so a Redis cache hit cannot pass the test.
+show_task() {
+  "${compose[@]}" exec -T postgres sh -ec \
+    'exec psql -X -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v task_id="$1"' \
+    sh "$task_id" <<'SQL'
+SELECT id || ' | ' || title FROM tasks WHERE id = :'task_id';
+SQL
+}
 
-docker compose up -d --force-recreate postgres
-
-for attempt in $(seq 1 40); do
-  if docker compose exec -T postgres pg_isready -U taskflow_user -d taskflow >/dev/null 2>&1; then
-    break
-  fi
-  sleep 2
-done
-
-# Allow the backend's PostgreSQL connection pool to reconnect.
-sleep 3
-
-curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/tasks" > /tmp/tasks-after-restart.json
-
-if jq -e --arg id "$TASK_ID" '.tasks[] | select((.id|tostring) == $id)' /tmp/tasks-after-restart.json >/dev/null; then
-  echo "PASS: task $TASK_ID survived PostgreSQL container recreation."
-else
-  cat /tmp/tasks-after-restart.json
-  echo "FAIL: task was not found after PostgreSQL recreation."
-  exit 1
-fi
+before=$(show_task)
+[[ -n "$before" ]]
+old_container=$("${compose[@]}" ps -q postgres)
+printf 'Before recreation (%s)\n%s\n' "$old_container" "$before"
+"${compose[@]}" stop postgres
+"${compose[@]}" rm -f postgres
+"${compose[@]}" up -d --wait --wait-timeout 120 postgres
+new_container=$("${compose[@]}" ps -q postgres)
+after=$(show_task)
+printf 'After recreation (%s)\n%s\n' "$new_container" "$after"
+[[ -n "$new_container" && "$old_container" != "$new_container" && "$before" == "$after" ]]
+curl -fsS --retry 15 --retry-delay 2 --retry-all-errors "$base_url/health"
+printf '\nPASS: PostgreSQL retained the task in a new container.\n'
