@@ -12,7 +12,7 @@
 
 ## 1. Problem Statement
 
-You are given a full-stack application (frontend, backend, PostgreSQL and Redis). Containerize it using Docker, run it using Docker Compose, publish the images to Docker Hub, deploy the application on a local Kubernetes cluster, and automate the image publishing using GitHub Actions.
+You are given a full-stack application (frontend, backend, PostgreSQL and Redis). Containerize it using Docker, run it using Docker Compose, publish the images to Docker Hub, deploy the application on a local Kubernetes cluster.
 
 Implement the solution on your own. You may be asked to explain it in the viva.
 
