@@ -1,4 +1,4 @@
-# Mid-Semester Examination – Software Engineering and DevOps
+# Makeup Examination – Software Engineering and DevOps
 
 **Topics:** Docker, Docker Compose, Docker Hub, Kubernetes and CI/CD
 
